@@ -1,0 +1,151 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function uid() { return request.auth.uid; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function active() { return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && me().status == 'active'; }
+    function isSA() { return active() && me().role == 'superadmin'; }
+    function isTop() { return active() && me().role in ['superadmin','dw','ddw']; }
+    function isPost() { return active() && me().role in ['pw','dpw']; }
+    function myPost(p) { return active() && me().get('postId','') == p; }
+    function postStaff(p) { return isPost() && myPost(p); }
+    function scopedRead() { return isTop() || resource.data.postId == 'all' || myPost(resource.data.postId); }
+    function scopedCreate() { return isTop() || myPost(request.resource.data.postId); }
+    function userLevel() { return isTop() ? 3 : (me().role in ['pw','dpw'] ? 2 : (me().role == 'sw' ? 1 : 0)); }
+    function lim(f, n) { return request.resource.data[f] is string && request.resource.data[f].size() <= n; }
+
+    // ---- Users (private profile + role; roles only changeable by Super Admin)
+    match /users/{id} {
+      allow read: if active() && (uid() == id || isTop()
+        || (isPost() && resource.data.postId == me().postId)
+        || (me().role == 'sw' && resource.data.sectorId == me().sectorId));
+      allow create, delete: if isSA();
+      allow update: if isSA() || (uid() == id && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['phone','address','emergencyContact','photoURL','photoPath']));
+    }
+    // ---- Public directory vs confidential records
+    match /wardenProfiles/{id} { allow read: if active(); allow write: if isSA(); }
+    match /privateMemberRecords/{id} { allow read: if isTop(); allow write: if isSA(); }
+    match /posts/{id} { allow read: if active(); allow write: if isSA(); }
+    match /sectors/{id} { allow read: if active(); allow write: if isSA(); }
+    match /settings/{id} { allow read: if active(); allow write: if isSA(); }
+
+    // ---- Operational records scoped by post
+    match /{col}/{id} {
+      allow read: if col in ['duties','trainings','meetings','notices','documents','gallery','emergencyAlerts','decisions'] && active() && (scopedRead() || (col == 'duties' && resource.data.get('assignedUids', []).hasAny([uid()]))) && (col != 'documents' || isTop() || resource.data.level <= userLevel());
+      allow create: if col in ['duties','trainings','meetings','notices','documents','emergencyAlerts']
+        && (isTop() || postStaff(request.resource.data.postId)) && lim('title', 200) && (col != 'documents' || (request.resource.data.level is int && request.resource.data.level >= 0 && request.resource.data.level <= 3));
+      allow create: if col == 'gallery' && active() && me().role != 'volunteer' && scopedCreate();
+      allow create: if col == 'decisions' && (isTop() || postStaff(request.resource.data.postId))
+        && request.resource.data.status in ['proposed','under discussion'];
+      allow update: if col in ['duties','trainings','meetings','notices','documents','gallery','emergencyAlerts']
+        && (isTop() || postStaff(resource.data.postId)) && request.resource.data.postId == resource.data.postId;
+      // Only Super Admin / DW / DDW may approve or reject decisions
+      allow update: if col == 'decisions' && (isTop() || (postStaff(resource.data.postId)
+        && !(request.resource.data.status in ['approved','rejected'])));
+      allow delete: if col in ['duties','trainings','meetings','notices','documents','gallery','emergencyAlerts','decisions'] && isSA();
+    }
+
+    // ---- Incidents: reporter or post staff
+    match /incidents/{id} {
+      allow read: if active() && (isTop() || resource.data.reportedBy == uid() || postStaff(resource.data.postId));
+      allow create: if active() && request.resource.data.reportedBy == uid() && scopedCreate();
+      allow update: if isTop() || postStaff(resource.data.postId);
+    }
+    // ---- Duty confirmations: deterministic ID dutyId_uid prevents duplicates
+    match /dutyConfirmations/{id} {
+      allow read: if active() && (resource.data.uid == uid() || isTop() || postStaff(resource.data.postId));
+      allow create, update: if active() && request.resource.data.uid == uid() && id.matches('.*_' + uid())
+        && (isTop() || myPost(request.resource.data.postId))
+        && request.resource.data.response in ['accepted','declined','clarification','pending'];
+    }
+    // ---- Attendance: deterministic ID prevents duplicates, records who marked
+    match /attendance/{id} {
+      allow read: if active() && (resource.data.uid == uid() || isTop() || (me().role in ['pw','dpw','sw'] && myPost(resource.data.postId)));
+      allow create, update: if active() && me().role in ['superadmin','dw','ddw','pw','dpw','sw']
+        && request.resource.data.markedBy == uid() && scopedCreate()
+        && request.resource.data.status in ['present','absent','late','excused'];
+    }
+    // ---- Feedback & support
+    match /{col2}/{id} {
+      allow read: if col2 in ['feedback','supportTickets'] && active() && (resource.data.uid == uid() || isSA());
+      allow create: if col2 in ['feedback','supportTickets'] && active() && request.resource.data.uid == uid() && request.resource.data.status in ['submitted','open'];
+      allow update: if col2 in ['feedback','supportTickets'] && isSA();
+    }
+    // ---- Notifications: own only; only the read flag may change; staff-side senders only
+    match /notifications/{id} {
+      allow read: if active() && resource.data.toUid == uid();
+      allow update: if active() && resource.data.toUid == uid() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create: if active() && me().role != 'volunteer' && request.resource.data.fromUid == uid() && request.resource.data.read == false;
+    }
+    // ---- ID cards: private record + public verification snapshot (no photo, no confidential data)
+    match /idCards/{id} { allow read: if active() && (id == uid() || isTop()); allow write: if isSA(); }
+    match /idVerify/{token} { allow get: if true; allow list: if false; allow write: if isSA(); }
+    // ---- Sub-records: member change history, decision history, alert acknowledgements
+    match /users/{u}/history/{h} { allow read, create: if isSA(); }
+    match /decisions/{did}/history/{h} {
+      allow read: if active() && (isTop() || get(/databases/$(database)/documents/decisions/$(did)).data.postId == 'all' || myPost(get(/databases/$(database)/documents/decisions/$(did)).data.postId));
+      allow create: if (isTop() || isPost()) && request.resource.data.by == uid();
+    }
+    match /emergencyAlerts/{aid}/acks/{u} {
+      allow read: if active() && (u == uid() || isTop() || isPost());
+      allow create: if active() && u == uid() && request.resource.data.uid == uid();
+    }
+    // ---- Unique member IDs (create-only claim), push tokens, feedback/support conversations
+    match /memberIds/{m2} { allow read, create, delete: if isSA(); }
+    match /pushTokens/{u2} { allow read, write: if active() && u2 == uid(); }
+    match /{col3}/{tid}/replies/{rid} {
+      allow read: if col3 in ['feedback','supportTickets'] && active() && (get(/databases/$(database)/documents/$(col3)/$(tid)).data.uid == uid() || isSA());
+      allow create: if col3 in ['feedback','supportTickets'] && active() && request.resource.data.uid == uid() && request.resource.data.at == request.time
+        && (get(/databases/$(database)/documents/$(col3)/$(tid)).data.uid == uid() || isSA());
+    }
+    // ---- Audit logs: append-only
+    match /auditLogs/{id} {
+      allow read: if isSA();
+      allow create: if active() && request.resource.data.uid == uid() && request.resource.data.at == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---- Chat: membership derived from group type + current assignments (auto-updates)
+    function canChat(gid) {
+      let g = get(/databases/$(database)/documents/chatGroups/$(gid)).data;
+      return active() && (g.type == 'division'
+        || (g.type == 'senior' && isTop())
+        || (g.type == 'leadership' && (isTop() || isPost()))
+        || (g.type == 'post' && (isTop() || (me().role in ['pw','dpw','sw'] && myPost(g.postId)))));
+    }
+    match /chatGroups/{gid} {
+      allow get: if exists(/databases/$(database)/documents/chatGroups/$(gid)) && canChat(gid);
+      allow write: if isSA();
+      // Per-user last-read time (read receipts / unread markers)
+      match /reads/{rid} {
+        allow read: if canChat(gid);
+        allow write: if canChat(gid) && rid == uid();
+      }
+      match /messages/{mid} {
+        allow read: if canChat(gid);
+        allow create: if canChat(gid) && request.resource.data.senderUid == uid() && request.resource.data.createdAt == request.time
+          && ((request.resource.data.type == 'text' && lim('text', 2000) && request.resource.data.text.size() > 0)
+           || (request.resource.data.type == 'file' && request.resource.data.filePath is string && request.resource.data.filePath.matches('uploads/.*')
+               && (!('text' in request.resource.data) || lim('text', 2000)))
+           || (request.resource.data.type == 'poll' && (isTop() || isPost()) && lim('question', 300) && request.resource.data.options is list
+               && request.resource.data.options.size() >= 2 && request.resource.data.options.size() <= 10));
+        allow update: if canChat(gid) && (
+          (resource.data.senderUid == uid() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text','edited','closed','closedBy','closedAt']))
+          || ((isTop() || isPost()) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned','closed','closedBy','closedAt'])));
+        allow delete: if canChat(gid) && (resource.data.senderUid == uid() || isSA());
+        // One vote per user. Doc ID = uid (named) or sha256(uid+mid) (anonymous), create-only: no changes, no re-votes.
+        match /voters/{v2} { allow read: if canChat(gid) && v2 == uid(); }
+        match /votes/{vid} {
+          function msg() { return get(/databases/$(database)/documents/chatGroups/$(gid)/messages/$(mid)).data; }
+          allow read: if canChat(gid);
+          allow create: if canChat(gid) && msg().type == 'poll' && msg().get('closed', false) == false && msg().get('demo', false) == false
+            && (msg().get('closesAt', null) == null || msg().closesAt > request.time)
+            && msg().get('anonymous', false) == false && vid == uid()
+            && request.resource.data.choices is list && request.resource.data.choices.size() >= 1
+            && request.resource.data.choices.size() <= msg().options.size()
+            && (msg().get('multi', false) || request.resource.data.choices.size() == 1);
+        }
+      }
+    }
+  }
+}
